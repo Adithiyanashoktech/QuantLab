@@ -2,8 +2,10 @@
 import pandas as pd
 import numpy as np
 
+from config import FEATURES
 
-def calculate_indicators(data):
+
+def calculate_indicators(data, include_unlabeled=False):
 
     df = data.copy()
 
@@ -51,5 +53,8 @@ def calculate_indicators(data):
         np.nan,
         inplace=True
     )
+
+    if include_unlabeled:
+        return df.dropna(subset=FEATURES)
 
     return df.dropna()

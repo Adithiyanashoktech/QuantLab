@@ -81,3 +81,70 @@ def download_multiple_assets(asset_dictionary):
                 )
 
     return market_data
+
+
+def download_live_prices(tickers):
+
+    prices = {}
+    errors = {}
+
+    for ticker in tickers:
+
+        try:
+
+            data = yf.download(
+                ticker,
+                period="1d",
+                interval="1m",
+                auto_adjust=True,
+                progress=False,
+                threads=False
+            )
+
+            if data.empty:
+                errors[ticker] = "No intraday quote was returned."
+                continue
+
+            if isinstance(data.columns, pd.MultiIndex):
+                data.columns = data.columns.get_level_values(0)
+
+            if "Close" not in data.columns:
+                errors[ticker] = "The quote response did not contain a close price."
+                continue
+
+            close = pd.to_numeric(
+                data["Close"],
+                errors="coerce"
+            ).dropna()
+
+            if close.empty or not np.isfinite(close.iloc[-1]) or close.iloc[-1] <= 0:
+                errors[ticker] = "No valid intraday price was returned."
+                continue
+
+            quote_timestamp = pd.Timestamp(close.index[-1])
+
+            if quote_timestamp.tzinfo is None:
+                quote_timestamp = quote_timestamp.tz_localize("UTC")
+            else:
+                quote_timestamp = quote_timestamp.tz_convert("UTC")
+
+            quote_age = (
+                pd.Timestamp.now(tz="UTC") - quote_timestamp
+            )
+
+            if quote_age > pd.Timedelta(minutes=30):
+                errors[ticker] = (
+                    "The latest quote is more than 30 minutes old; "
+                    "the bot will not trade on stale prices."
+                )
+                continue
+
+            prices[ticker] = {
+                "price": float(close.iloc[-1]),
+                "timestamp": quote_timestamp.isoformat()
+            }
+
+        except Exception as error:
+            errors[ticker] = str(error)
+
+    return prices, errors

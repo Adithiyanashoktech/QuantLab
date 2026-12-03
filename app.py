@@ -14,21 +14,29 @@ from config import (
     ASSETS,
     INITIAL_CAPITAL,
     DEFAULT_PROFIT_GOAL,
-    DEFAULT_GOAL_PERIOD
+    DEFAULT_GOAL_PERIOD,
+    CONFIDENCE_THRESHOLD,
+    MAX_ASSET_WEIGHT
 )
 
-from data_engine import download_multiple_assets
+from data_engine import (
+    download_asset,
+    download_live_prices,
+    download_multiple_assets
+)
 
 from indicators import calculate_indicators
 
 from ml_engine import (
     train_models,
-    ensemble_predictions
+    ensemble_predictions,
+    predict_latest_probability
 )
 
 from backtester import run_backtest
 
 from paper_trader import PaperTradingAccount
+from portfolio import generate_portfolio_weights
 
 from analytics import (
     calculate_performance,
@@ -49,6 +57,60 @@ st.set_page_config(
 )
 
 
+@st.cache_data(ttl="1h", max_entries=4)
+def load_paper_training_data(tickers):
+
+    return {
+        ticker: data
+        for ticker in tickers
+        if (data := download_asset(ticker)) is not None
+    }
+
+
+@st.cache_data(ttl="1h", max_entries=4)
+def calculate_paper_signals(tickers):
+
+    historical_data = load_paper_training_data(tickers)
+    probabilities = {}
+    errors = {}
+
+    for ticker in tickers:
+
+        raw_data = historical_data.get(ticker)
+
+        if raw_data is None:
+            errors[ticker] = "Historical training data is unavailable."
+            continue
+
+        try:
+            index = pd.DatetimeIndex(raw_data.index)
+            market_date = pd.Timestamp.now(
+                tz=index.tz or "UTC"
+            ).date()
+
+            if not index.empty and index[-1].date() == market_date:
+                raw_data = raw_data.iloc[:-1]
+
+            features = calculate_indicators(
+                raw_data,
+                include_unlabeled=True
+            )
+            probability = predict_latest_probability(features)
+        except Exception as error:
+            errors[ticker] = f"Model signal failed: {error}"
+            continue
+
+        if probability is None:
+            errors[ticker] = (
+                "Not enough valid completed daily history for a model signal."
+            )
+            continue
+
+        probabilities[ticker] = probability
+
+    return probabilities, errors
+
+
 # ==========================================================
 # 2. SESSION STATE
 # ==========================================================
@@ -67,6 +129,15 @@ if "goals" not in st.session_state:
 
 if "risk" not in st.session_state:
     st.session_state.risk = None
+
+if "paper_account" not in st.session_state:
+    st.session_state.paper_account = None
+
+if "paper_cycle_errors" not in st.session_state:
+    st.session_state.paper_cycle_errors = []
+
+if "paper_signal_rows" not in st.session_state:
+    st.session_state.paper_signal_rows = []
 
 
 # ==========================================================
@@ -420,7 +491,262 @@ if run_button:
 
 
 # ==========================================================
-# 9. DASHBOARD RESULTS
+# 8A. LIVE-PRICE PAPER TRADING
+# ==========================================================
+
+st.divider()
+st.header("Automated paper trading")
+st.warning(
+    "Simulation only: this bot does not connect to a broker or place real orders. "
+    "Intraday quotes from Yahoo Finance may be delayed or unavailable. "
+    "The account is kept in this browser session and may reset when the session ends."
+)
+
+paper_auto_run = st.toggle(
+    "Automatically run a paper-trading cycle every 15 minutes while this page is open",
+    key="paper_auto_run"
+)
+
+
+@st.fragment(run_every="15m" if paper_auto_run else None)
+def render_paper_trading():
+
+    account = st.session_state.paper_account
+
+    run_cycle = st.button(
+        "Run paper bot cycle now",
+        type="primary"
+    )
+
+    if paper_auto_run or run_cycle:
+
+        if account is None:
+            account = PaperTradingAccount(capital)
+            st.session_state.paper_account = account
+
+        if not selected_assets:
+            st.error("Select at least one asset in the sidebar.")
+        else:
+            with st.spinner(
+                "Refreshing intraday prices and calculating model signals..."
+            ):
+                selected_tickers = tuple(selected_assets)
+                probabilities, signal_errors = calculate_paper_signals(
+                    selected_tickers
+                )
+                quotes, quote_errors = download_live_prices(
+                    selected_tickers
+                )
+
+                cycle_errors = {
+                    ticker: message
+                    for ticker, message in quote_errors.items()
+                }
+                cycle_errors.update(signal_errors)
+
+                managed_tickers = [
+                    ticker
+                    for ticker in probabilities
+                    if ticker in quotes
+                ]
+
+                weights = generate_portfolio_weights(
+                    pd.Series(probabilities)
+                )
+
+                if quotes:
+                    account.update_prices(quotes)
+
+                if managed_tickers:
+                    trades = account.rebalance(
+                        weights.to_dict(),
+                        quotes,
+                        managed_tickers
+                    )
+                    st.session_state.paper_signal_rows = [
+                        {
+                            "Ticker": ticker,
+                            "Probability": probability,
+                            "Target Weight": float(weights.get(ticker, 0.0)),
+                            "Model Signal": (
+                                "Buy"
+                                if probability >= CONFIDENCE_THRESHOLD
+                                else "Hold cash / exit"
+                            ),
+                            "Quote": quotes[ticker]["price"],
+                            "Quote Time": pd.Timestamp(
+                                quotes[ticker]["timestamp"]
+                            )
+                        }
+                        for ticker, probability in probabilities.items()
+                        if ticker in quotes
+                    ]
+                    account.balance = account.equity()
+                    st.success(
+                        f"Paper cycle complete. Simulated orders: {len(trades)}."
+                    )
+                elif not quotes:
+                    st.error(
+                        "No intraday prices were available; no simulated orders were placed."
+                    )
+                else:
+                    account.rebalance({}, quotes, [])
+                    st.warning(
+                        "No complete model-and-price signals were available; "
+                        "no simulated orders were placed."
+                    )
+
+                st.session_state.paper_cycle_errors = [
+                    f"{ticker}: {message}"
+                    for ticker, message in cycle_errors.items()
+                ]
+
+    account = st.session_state.paper_account
+
+    if account is None:
+        st.info(
+            "Choose your virtual starting capital in the sidebar, then run a paper bot cycle."
+        )
+        return
+
+    if st.session_state.paper_cycle_errors:
+        st.warning(
+            "Some selected assets were skipped this cycle:\n\n"
+            + "\n".join(
+                f"- {message}"
+                for message in st.session_state.paper_cycle_errors
+            )
+        )
+
+    summary = account.account_summary()
+
+    with st.container(horizontal=True):
+        st.metric(
+            "Virtual equity",
+            f"${summary['Current Virtual Balance']:,.2f}",
+            border=True
+        )
+        st.metric(
+            "Total simulated P&L",
+            f"${summary['Total P&L']:,.2f}",
+            delta=f"{summary['Return Percentage']:.2f}% return",
+            border=True
+        )
+        st.metric(
+            "Available cash",
+            f"${summary['Cash']:,.2f}",
+            border=True
+        )
+        st.metric(
+            "Unrealized P&L",
+            f"${summary['Unrealized P&L']:,.2f}",
+            border=True
+        )
+
+    st.caption(
+        f"Starting virtual capital: ${summary['Starting Balance']:,.2f} · "
+        f"Realized P&L: ${summary['Realized P&L']:,.2f} · "
+        f"Maximum target per asset: {MAX_ASSET_WEIGHT:.0%}. "
+        "Signals use daily history; simulated fills use the latest available intraday quote."
+    )
+
+    if account.equity_history:
+        equity_history = pd.DataFrame(account.equity_history)
+        st.line_chart(
+            equity_history,
+            x="Timestamp",
+            y="Equity",
+            alt="Virtual account equity recorded after each paper-trading cycle"
+        )
+
+    position_rows = [
+        {
+            "Ticker": ticker,
+            "Quantity": position["quantity"],
+            "Average Cost": position["average_cost"],
+            "Latest Price": account.last_prices.get(
+                ticker,
+                position["average_cost"]
+            ),
+            "Market Value": (
+                position["quantity"]
+                * account.last_prices.get(
+                    ticker,
+                    position["average_cost"]
+                )
+            ),
+            "Unrealized P&L": (
+                position["quantity"]
+                * (
+                    account.last_prices.get(
+                        ticker,
+                        position["average_cost"]
+                    )
+                    - position["average_cost"]
+                )
+            )
+        }
+        for ticker, position in account.positions.items()
+    ]
+
+    st.subheader("Open simulated positions")
+
+    if position_rows:
+        st.dataframe(
+            pd.DataFrame(position_rows),
+            hide_index=True,
+            alt="Open paper-trading positions, quantities, market values, and unrealized profit or loss",
+            column_config={
+                "Average Cost": st.column_config.NumberColumn(format="$%.2f"),
+                "Latest Price": st.column_config.NumberColumn(format="$%.2f"),
+                "Market Value": st.column_config.NumberColumn(format="$%.2f"),
+                "Unrealized P&L": st.column_config.NumberColumn(format="$%.2f")
+            }
+        )
+    else:
+        st.caption("No open simulated positions.")
+
+    if st.session_state.paper_signal_rows:
+        st.subheader("Latest model signals")
+        st.dataframe(
+            pd.DataFrame(st.session_state.paper_signal_rows),
+            hide_index=True,
+            alt="Most recent model probabilities, target allocations, and intraday prices",
+            column_config={
+                "Probability": st.column_config.NumberColumn(
+                    format="percent"
+                ),
+                "Target Weight": st.column_config.NumberColumn(
+                    format="percent"
+                ),
+                "Quote": st.column_config.NumberColumn(format="$%.2f"),
+                "Quote Time": st.column_config.DatetimeColumn(
+                    "Quote time"
+                )
+            }
+        )
+
+    if account.transactions:
+        st.subheader("Recent simulated trades")
+        st.dataframe(
+            pd.DataFrame(account.transactions[-20:]).iloc[::-1],
+            hide_index=True,
+            alt="Most recent simulated buys and sells with prices, fees, and realized profit or loss",
+            column_config={
+                "Quantity": st.column_config.NumberColumn(format="%.6f"),
+                "Price": st.column_config.NumberColumn(format="$%.2f"),
+                "Notional": st.column_config.NumberColumn(format="$%.2f"),
+                "Fee": st.column_config.NumberColumn(format="$%.2f"),
+                "Realized P&L": st.column_config.NumberColumn(format="$%.2f")
+            }
+        )
+
+
+render_paper_trading()
+
+
+# ==========================================================
+# 9. HISTORICAL DASHBOARD RESULTS
 # ==========================================================
 
 if st.session_state.history is not None:
@@ -740,4 +1066,3 @@ st.caption(
     "ASTRAQUANT AI v2.0 | Quantitative Research "
     "| Historical Backtesting | Paper Trading"
 )
-

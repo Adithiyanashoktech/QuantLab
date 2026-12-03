@@ -15,6 +15,29 @@ from sklearn.metrics import (
 from config import FEATURES, TRAINING_RATIO
 
 
+def _create_models():
+
+    return {
+
+        "Random Forest": RandomForestClassifier(
+            n_estimators=200,
+            max_depth=6,
+            min_samples_leaf=5,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1
+        ),
+
+        "Gradient Boosting": GradientBoostingClassifier(
+            n_estimators=100,
+            learning_rate=0.05,
+            max_depth=2,
+            random_state=42
+        )
+
+    }
+
+
 def train_models(data):
 
     if len(data) < 300:
@@ -34,25 +57,7 @@ def train_models(data):
     X_test = test[FEATURES]
     y_test = test["Target"]
 
-    models = {
-
-        "Random Forest": RandomForestClassifier(
-            n_estimators=200,
-            max_depth=6,
-            min_samples_leaf=5,
-            class_weight="balanced",
-            random_state=42,
-            n_jobs=-1
-        ),
-
-        "Gradient Boosting": GradientBoostingClassifier(
-            n_estimators=100,
-            learning_rate=0.05,
-            max_depth=2,
-            random_state=42
-        )
-
-    }
+    models = _create_models()
 
     trained_models = {}
 
@@ -99,6 +104,40 @@ def train_models(data):
         "test": test,
         "predictions": predictions
     }
+
+
+def predict_latest_probability(data):
+
+    training = data.dropna(
+        subset=FEATURES + ["Target"]
+    )
+
+    latest = data.dropna(
+        subset=FEATURES
+    ).tail(1)
+
+    if len(training) < 300 or latest.empty:
+        return None
+
+    if training["Target"].nunique() < 2:
+        return None
+
+    probabilities = []
+
+    for model in _create_models().values():
+
+        model.fit(
+            training[FEATURES],
+            training["Target"]
+        )
+
+        probabilities.append(
+            model.predict_proba(
+                latest[FEATURES]
+            )[0, 1]
+        )
+
+    return float(np.mean(probabilities))
 
 
 def ensemble_predictions(model_results):
